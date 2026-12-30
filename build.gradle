@@ -1,0 +1,33 @@
+plugins {
+    id 'java'
+}
+
+repositories {
+    mavenCentral()
+}
+
+// Компилируем фрагмент сервиса вместе с тестовыми моделями.
+sourceSets {
+    test {
+        java {
+            srcDir '.'
+            include 'TransferService.java', 'example/transfer/*.java'
+        }
+    }
+}
+
+dependencies {
+    testImplementation platform('org.springframework.boot:spring-boot-dependencies:3.5.8')
+    testImplementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testImplementation 'org.springframework.kafka:spring-kafka'
+    testCompileOnly 'org.projectlombok:lombok'
+    testAnnotationProcessor platform('org.springframework.boot:spring-boot-dependencies:3.5.8')
+    testAnnotationProcessor 'org.projectlombok:lombok'
+    testRuntimeOnly 'com.h2database:h2'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+test {
+    useJUnitPlatform()
+}
