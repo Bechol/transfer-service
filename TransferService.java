@@ -2,7 +2,6 @@ package example.transfer;
 
 import java.util.UUID;
 import lombok.RequiredArgsConstructor;
-import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -11,25 +10,23 @@ import org.springframework.transaction.annotation.Transactional;
 class TransferService {
     private final AccountRepository accountRepository;
     private final TransferRepository transferRepository;
-    private final KafkaTemplate<String, TransferCreated> kafkaTemplate;
+    private final TransferOutboxStore outbox;
 
     @Transactional
     public TransferResponse create(CreateTransfer cmd, String idempotencyKey) {
-        return transferRepository.findByIdempotencyKey(idempotencyKey)
+        if (cmd.amount().signum() < 0) {
+            throw new IllegalArgumentException("Transfer amount must not be negative");
+        }
+
+        UUID transferId = UUID.randomUUID();
+        return transferRepository.reserveOrFind(cmd, idempotencyKey, transferId)
             .map(TransferResponse::from)
             .orElseGet(() -> {
-                Account source = accountRepository.findById(cmd.fromAccountId())
-                    .orElseThrow(AccountNotFound::new);
-
-                if (source.getBalance().compareTo(cmd.amount()) < 0) {
-                    throw new InsufficientFunds();
-                }
-
-                source.setBalance(source.getBalance().subtract(cmd.amount()));
+                accountRepository.debit(cmd.fromAccountId(), cmd.amount());
 
                 Transfer transfer = transferRepository.save(
                     Transfer.pending(
-                        UUID.randomUUID(),
+                        transferId,
                         idempotencyKey,
                         cmd.fromAccountId(),
                         cmd.toAccountId(),
@@ -38,11 +35,7 @@ class TransferService {
                     )
                 );
 
-                kafkaTemplate.send(
-                    "transfer-created",
-                    transfer.getId().toString(),
-                    new TransferCreated(transfer.getId())
-                );
+                outbox.enqueue(new TransferCreated(transfer.getId(), UUID.randomUUID()));
 
                 return TransferResponse.from(transfer);
             });

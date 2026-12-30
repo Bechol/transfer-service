@@ -2,29 +2,28 @@ package example.transfer;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.reset;
+import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import java.math.BigDecimal;
-import java.util.List;
-import java.util.Optional;
+import java.time.Duration;
 import java.util.UUID;
-import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
-import org.springframework.boot.autoconfigure.domain.EntityScan;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -32,22 +31,35 @@ import org.springframework.context.annotation.Import;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
- * Интеграционные тесты списания со счёта, идемпотентности и отправки событий в Kafka.
- * Транзакции выполняются в H2 через Spring, Kafka заменена заглушкой.
+ * Проверяет транзакции и ограничения в PostgreSQL. Отправка в Kafka заменена заглушкой,
+ * чтобы вручную задать результат и момент её завершения.
  */
+@Testcontainers
 @SpringBootTest(
     classes = TransferServiceTest.TestConfig.class,
-    webEnvironment = SpringBootTest.WebEnvironment.NONE,
-    properties = {
-        "spring.datasource.url=jdbc:h2:mem:transfers;DB_CLOSE_DELAY=-1;LOCK_TIMEOUT=5000",
-        "spring.jpa.hibernate.ddl-auto=create-drop"
-    }
+    webEnvironment = SpringBootTest.WebEnvironment.NONE
 )
 class TransferServiceTest {
+    @Container
+    static final PostgreSQLContainer<?> DATABASE = new PostgreSQLContainer<>("postgres:16");
+
+    @DynamicPropertySource
+    static void databaseProperties(DynamicPropertyRegistry registry) {
+        registry.add("spring.datasource.url", DATABASE::getJdbcUrl);
+        registry.add("spring.datasource.username", DATABASE::getUsername);
+        registry.add("spring.datasource.password", DATABASE::getPassword);
+    }
+
+    private static final UUID CLIENT_ID = UUID.randomUUID();
     private static final UUID SOURCE_ID = UUID.randomUUID();
     private static final UUID DESTINATION_ID = UUID.randomUUID();
     private static final BigDecimal INITIAL_BALANCE = new BigDecimal("200");
@@ -56,11 +68,13 @@ class TransferServiceTest {
     @Autowired private TransferService service;
     @Autowired private JdbcTemplate jdbc;
     @Autowired private PlatformTransactionManager transactions;
-    @Autowired private AccountReadBarrier barrier;
+    @Autowired private TransferOutboxPublisher publisher;
     @Autowired private KafkaTemplate<String, TransferCreated> kafka;
 
     @BeforeEach
     void setUp() {
+        jdbc.update("delete from transfer_outbox");
+        jdbc.update("delete from transfer_idempotency");
         jdbc.update("delete from transfer_record");
         jdbc.update("delete from account");
         jdbc.update("insert into account (id, balance) values (?, ?)", SOURCE_ID, INITIAL_BALANCE);
@@ -83,98 +97,168 @@ class TransferServiceTest {
         assertThatThrownBy(() -> service.create(command("100"), "second"))
             .isInstanceOf(InsufficientFunds.class);
         assertThat(transferCount()).isEqualTo(1);
+        assertThat(keyCount()).isEqualTo(1);
+        assertThat(outboxCount()).isEqualTo(1);
         assertThat(balance()).isEqualByComparingTo("50");
     }
 
     /**
-     * Два запроса с разными ключами пытаются перевести 150 и 100 с одного счёта.
-     * Оба читают исходный баланс 200 до того, как кто-либо его обновит.
+     * Запрос на перевод 100 ждёт, пока завершится транзакция перевода на 150 с другим ключом.
      *
-     * <p>Ожидаем: сохраняется только один перевод. Его сумма и остаток на счёте в сумме дают 200.
-     *
-     * <p>Сейчас: сохраняются оба перевода, но одно обновление баланса затирает другое.
+     * <p>При исходном балансе 200 второй запрос отклоняется. В базе остаётся один перевод,
+     * на счёте — 50.
      */
     @Test
-    void concurrentRequestsWithDifferentKeysCannotBothSpendTheSameBalance() throws Exception {
-        var responses = concurrently(
-            () -> createUnlessInsufficientFunds(command("150"), "first"),
-            () -> createUnlessInsufficientFunds(command("100"), "second")
-        );
-        var recordedAmount = jdbc.queryForObject("select sum(amount) from transfer_record", BigDecimal.class);
+    void concurrentRequestsWithDifferentKeysCannotBothSpendTheSameBalance() {
+        var responses = runOverlapping(command("150"), "first", command("100"), "second");
 
         assertAll(
-            () -> assertThat(responses.stream().flatMap(Optional::stream).toList())
-                .as("successful requests").hasSize(1),
+            () -> assertThat(responses.first().status()).isEqualTo("PENDING"),
+            () -> assertThatThrownBy(responses.second()::join).hasCauseInstanceOf(InsufficientFunds.class),
             () -> assertThat(transferCount()).as("committed transfers").isEqualTo(1),
-            () -> assertThat(balance().add(recordedAmount))
-                .as("remaining balance plus recorded transfers").isEqualByComparingTo(INITIAL_BALANCE)
+            () -> assertThat(balance()).isEqualByComparingTo("50")
         );
     }
 
     /**
-     * Два запроса на перевод 100 приходят с одинаковым ключом и одинаковыми параметрами.
-     * Оба проверяют ключ до фиксации перевода, поэтому ни один не находит записи.
-     *
-     * <p>Ожидаем: оба запроса возвращают один и тот же ID. В БД остаётся один перевод,
-     * на счёте — 100.
-     *
-     * <p>Сейчас: каждый запрос создаёт свою запись и возвращает свой ID.
+     * Два запроса с разными ключами пытаются перевести 150 и 50 со счёта с балансом 200.
+     * Денег хватает на оба перевода: в БД остаются две записи и нулевой остаток.
      */
     @Test
-    void concurrentRequestsWithTheSameKeyReturnTheSameTransfer() throws Exception {
-        var command = command("100");
-        var responses = concurrently(
-            () -> service.create(command, "same-key"),
-            () -> service.create(command, "same-key")
-        );
+    void concurrentRequestsWithDifferentKeysBothSucceedWhenFundsCoverBoth() {
+        var responses = runOverlapping(command("150"), "first", command("50"), "second");
 
         assertAll(
-            () -> assertThat(responses).extracting(TransferResponse::id)
-                .as("IDs returned to both clients").containsOnly(responses.get(0).id()),
+            () -> assertThat(responses.first().status()).isEqualTo("PENDING"),
+            () -> assertThat(responses.second().join().status()).isEqualTo("PENDING"),
+            () -> assertThat(transferCount()).isEqualTo(2),
+            () -> assertThat(balance()).isZero()
+        );
+    }
+
+    /**
+     * Два запроса на перевод 100 одновременно приходят с одинаковым ключом и параметрами.
+     *
+     * <p>Ожидаем: оба запроса возвращают один и тот же ID. В БД остаётся один перевод,
+     * одна запись для отправки в Kafka, а на счёте — 100.
+     */
+    @Test
+    void concurrentRequestsWithTheSameKeyReturnTheSameTransfer() {
+        var command = command("100");
+        var responses = runOverlapping(command, "same-key", command, "same-key");
+
+        assertAll(
+            () -> assertThat(responses.second().join()).isEqualTo(responses.first()),
             () -> assertThat(transferCount()).as("committed transfers").isEqualTo(1),
+            () -> assertThat(keyCount()).isEqualTo(1),
+            () -> assertThat(outboxCount()).isEqualTo(1),
             () -> assertThat(balance()).isEqualByComparingTo("100")
         );
     }
 
+    /** Повтор с другой суммой не создаёт ещё один перевод, а эквивалентная сумма возвращает исходный ID. */
+    @Test
+    void reusedKeyMustHaveTheSameRequest() {
+        var first = service.create(command("100"), "same-key");
+
+        assertThat(service.create(command("100.00"), "same-key")).isEqualTo(first);
+        assertThatThrownBy(() -> service.create(command("50"), "same-key"))
+            .isInstanceOf(IdempotencyConflict.class);
+        assertThat(transferCount()).isEqualTo(1);
+        assertThat(outboxCount()).isEqualTo(1);
+        assertThat(balance()).isEqualByComparingTo("100");
+    }
+
+    /** Одинаковый ключ не связывает операции разных клиентов. */
+    @Test
+    void theSameKeyCanBeUsedByDifferentClients() {
+        var first = service.create(command("100"), "shared-key");
+        var second = service.create(new CreateTransfer(
+            UUID.randomUUID(), SOURCE_ID, DESTINATION_ID, new BigDecimal("100"), "USD"), "shared-key");
+
+        assertThat(first.id()).isNotEqualTo(second.id());
+        assertThat(keyCount()).isEqualTo(2);
+        assertThat(transferCount()).isEqualTo(2);
+        assertThat(outboxCount()).isEqualTo(2);
+        assertThat(balance()).isZero();
+    }
+
+    /** Отрицательная сумма отклоняется без изменения баланса и без новых записей в БД. */
+    @Test
+    void negativeAmountDoesNotChangeTheBalanceOrCreateATransfer() {
+        assertThatThrownBy(() -> service.create(command("-10"), "negative-amount"))
+            .isInstanceOf(IllegalArgumentException.class);
+
+        assertThat(balance()).isEqualByComparingTo(INITIAL_BALANCE);
+        assertThat(keyCount()).isZero();
+        assertThat(transferCount()).isZero();
+        assertThat(outboxCount()).isZero();
+    }
+
+    /** Если денег недостаточно, ключ не занят навсегда: после пополнения тот же запрос проходит. */
+    @Test
+    void failedDebitDoesNotReserveTheKey() {
+        assertThatThrownBy(() -> service.create(command("250"), "retry"))
+            .isInstanceOf(InsufficientFunds.class);
+        assertThat(keyCount()).isZero();
+        assertThat(transferCount()).isZero();
+        assertThat(outboxCount()).isZero();
+
+        jdbc.update("update account set balance = 300 where id = ?", SOURCE_ID);
+        assertThat(service.create(command("250"), "retry").status()).isEqualTo("PENDING");
+        assertThat(balance()).isEqualByComparingTo("50");
+    }
+
     /**
-     * При балансе 200 запрашиваем перевод на 150. После возврата из сервиса
-     * откатываем внешнюю транзакцию.
+     * Отправщик не видит перевод до коммита. После отката не остаётся ни списания,
+     * ни перевода, ни ключа, ни события для отправки.
      *
-     * <p>Ожидаем: баланс остаётся 200, перевода в БД нет, отправка в Kafka не запускается.
-     *
-     * <p>Сейчас: БД откатывает изменения, но сервис уже вызвал {@code send}.
+     * <p>Повтор с тем же ключом после отката должен создать новый перевод.
      */
     @Test
     void rolledBackTransferMustNotBeSentToKafka() {
         new TransactionTemplate(transactions).executeWithoutResult(status -> {
             service.create(command("150"), "rolled-back");
+            publisher.publishPending();
+            verifyNoInteractions(kafka);
             status.setRollbackOnly();
         });
 
         assertThat(transferCount()).isZero();
+        assertThat(keyCount()).isZero();
+        assertThat(outboxCount()).isZero();
         assertThat(balance()).isEqualByComparingTo(INITIAL_BALANCE);
+        publisher.publishPending();
         verifyNoInteractions(kafka);
+        assertThat(service.create(command("150"), "rolled-back").status()).isEqualTo("PENDING");
     }
 
     /**
-     * Перевод на 150 при исходном балансе 200 фиксируется в БД, пока отправка в Kafka
-     * ещё не завершена. После возврата из сервиса имитируем ошибку отправки.
-     *
-     * <p>Сейчас: клиент уже получил {@code PENDING}, а в БД остаются перевод и баланс 50.
+     * После ошибки отправки событие остаётся в БД. Повторная попытка отправляет тот же
+     * {@code eventId}, а подтверждённое событие больше не отправляется.
      */
     @Test
-    void aLateKafkaFailureLeavesTheDebitAndPendingTransferCommitted() {
-        var delivery = new CompletableFuture<SendResult<String, TransferCreated>>();
-        when(kafka.send(eq(TOPIC), anyString(), any(TransferCreated.class))).thenReturn(delivery);
-
+    void outboxRetriesTheSameEventAfterKafkaFailure() {
         var response = service.create(command("150"), "failed-delivery");
-        assertThat(delivery.completeExceptionally(new IllegalStateException("Broker did not acknowledge send")))
-            .isTrue();
+        var event = new TransferCreated(response.id(), eventId(response.id()));
+        CompletableFuture<SendResult<String, TransferCreated>> failure =
+            CompletableFuture.failedFuture(new IllegalStateException("Broker did not acknowledge send"));
+        when(kafka.send(TOPIC, response.id().toString(), event))
+            .thenReturn(failure)
+            .thenReturn(CompletableFuture.completedFuture(null));
 
-        verify(kafka).send(TOPIC, response.id().toString(), new TransferCreated(response.id()));
-        assertThat(response.status()).isEqualTo("PENDING");
-        assertThat(jdbc.queryForObject("select status from transfer_record where id = ?", String.class, response.id()))
-            .isEqualTo("PENDING");
+        verifyNoInteractions(kafka);
+        publisher.publishPending();
+        assertThat(unpublishedCount()).isEqualTo(1);
+        assertThat(balance()).isEqualByComparingTo("50");
+
+        jdbc.update("update transfer_outbox set next_attempt_at = now() where event_id = ?", event.eventId());
+        publisher.publishPending();
+        publisher.publishPending();
+
+        verify(kafka, times(2)).send(TOPIC, response.id().toString(), event);
+        assertThat(unpublishedCount()).isZero();
+        assertThat(outboxCount()).isEqualTo(1);
         assertThat(balance()).isEqualByComparingTo("50");
     }
 
@@ -186,51 +270,64 @@ class TransferServiceTest {
         return jdbc.queryForObject("select count(*) from transfer_record", Long.class);
     }
 
+    private long keyCount() {
+        return jdbc.queryForObject("select count(*) from transfer_idempotency", Long.class);
+    }
+
+    private long outboxCount() {
+        return jdbc.queryForObject("select count(*) from transfer_outbox", Long.class);
+    }
+
+    private long unpublishedCount() {
+        return jdbc.queryForObject("select count(*) from transfer_outbox where published_at is null", Long.class);
+    }
+
+    private UUID eventId(UUID transferId) {
+        return jdbc.queryForObject("select event_id from transfer_outbox where transfer_id = ?", UUID.class, transferId);
+    }
+
     private CreateTransfer command(String amount) {
-        return new CreateTransfer(SOURCE_ID, DESTINATION_ID, new BigDecimal(amount), "USD");
+        return new CreateTransfer(CLIENT_ID, SOURCE_ID, DESTINATION_ID, new BigDecimal(amount), "USD");
     }
 
-    private Optional<TransferResponse> createUnlessInsufficientFunds(CreateTransfer command, String key) {
+    /** Первую транзакцию фиксируем только после того, как PostgreSQL подтвердит ожидание второй. */
+    private TransferAttempts runOverlapping(CreateTransfer first, String firstKey, CreateTransfer second, String secondKey) {
+        var worker = Executors.newSingleThreadExecutor();
+        var transaction = new TransactionTemplate(transactions);
+        var secondPid = new AtomicInteger();
         try {
-            return Optional.of(service.create(command, key));
-        } catch (InsufficientFunds ignored) {
-            return Optional.empty();
-        }
-    }
+            var responses = transaction.execute(status -> {
+                int firstPid = jdbc.queryForObject("select pg_backend_pid()", Integer.class);
+                var firstResponse = service.create(first, firstKey);
+                var secondResponse = CompletableFuture.supplyAsync(() -> transaction.execute(secondStatus -> {
+                    secondPid.set(jdbc.queryForObject("select pg_backend_pid()", Integer.class));
+                    return service.create(second, secondKey);
+                }), worker);
 
-    private <T> List<T> concurrently(Callable<T> first, Callable<T> second) throws Exception {
-        var workers = Executors.newFixedThreadPool(2);
-        barrier.arm();
-        try {
-            var firstResult = workers.submit(first);
-            var secondResult = workers.submit(second);
-            return List.of(firstResult.get(15, TimeUnit.SECONDS), secondResult.get(15, TimeUnit.SECONDS));
+                await("вторая транзакция ждёт блокировку первой")
+                    .atMost(Duration.ofSeconds(10))
+                    .failFast("вторая транзакция завершилась до ожидания блокировки", secondResponse::isDone)
+                    .until(() -> secondPid.get() != 0 && Boolean.TRUE.equals(jdbc.queryForObject(
+                        "select ? = any(pg_blocking_pids(?))", Boolean.class, firstPid, secondPid.get())));
+                return new TransferAttempts(firstResponse, secondResponse);
+            });
+
+            await("вторая транзакция завершилась после фиксации первой")
+                .atMost(Duration.ofSeconds(10))
+                .until(responses.second()::isDone);
+            return responses;
         } finally {
-            workers.shutdownNow();
-            barrier.disarm();
+            worker.shutdownNow();
         }
     }
+
+    private record TransferAttempts(TransferResponse first, CompletableFuture<TransferResponse> second) {}
 
     @Configuration(proxyBeanMethods = false)
     @EnableAutoConfiguration
-    @EntityScan(basePackageClasses = Account.class)
-    @Import(TransferService.class)
+    @Import({TransferService.class, AccountRepository.class, TransferRepository.class,
+        TransferOutboxStore.class, TransferOutboxPublisher.class})
     static class TestConfig {
-        @Bean
-        AccountReadBarrier accountReadBarrier() {
-            return new AccountReadBarrier();
-        }
-
-        @Bean
-        AccountRepository accountRepository(AccountReadBarrier barrier) {
-            return new AccountRepository(barrier);
-        }
-
-        @Bean
-        TransferRepository transferRepository() {
-            return new TransferRepository();
-        }
-
         @Bean
         @SuppressWarnings("unchecked")
         KafkaTemplate<String, TransferCreated> kafkaTemplate() {
